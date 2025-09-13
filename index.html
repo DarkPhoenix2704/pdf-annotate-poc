@@ -1,0 +1,571 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>PDF Annotator</title>
+    <style>
+
+        .container {
+            display: flex;
+            width: 100%;
+            height: 100vh;
+        }
+
+        #pdf-container {
+            flex: 1;
+            position: relative;
+            overflow-y: auto;
+            background: #525659;
+        }
+
+        .sidebar {
+            width: 250px;
+            background: white;
+            border-left: 1px solid #ccc;
+            padding: 20px;
+            overflow-y: auto;
+        }
+
+        .annotation-item {
+            padding: 10px;
+            margin-bottom: 10px;
+            border: 1px solid #ddd;
+            border-radius: 4px;
+            cursor: pointer;
+            transition: background-color 0.2s;
+        }
+
+        .annotation-item:hover {
+            background-color: #f5f5f5;
+        }
+
+        .annotation-item.selected {
+            background-color: #e3f2fd;
+            border-color: #2196f3;
+        }
+
+        .annotation-meta {
+            font-size: 12px;
+            color: #666;
+            margin-top: 5px;
+        }
+
+
+
+        .page-container {
+            position: relative;
+            margin: 20px auto;
+            background: white;
+            box-shadow: 0 0 10px rgba(0,0,0,0.3);
+        }
+
+        .annotation-layer {
+            position: absolute;
+            top: 0;
+            left: 0;
+            pointer-events: none;
+        }
+
+        .annotation {
+            position: absolute;
+            border: 2px solid #FF0000;
+            background: rgba(255, 0, 0, 0.2);
+            pointer-events: all;
+            cursor: move;
+        }
+
+        .resize-handle {
+            position: absolute;
+            width: 8px;
+            height: 8px;
+            background-color: white;
+            border: 1px solid #FF0000;
+        }
+
+        .resize-handle.nw { top: -4px; left: -4px; cursor: nw-resize; }
+        .resize-handle.ne { top: -4px; right: -4px; cursor: ne-resize; }
+        .resize-handle.sw { bottom: -4px; left: -4px; cursor: sw-resize; }
+        .resize-handle.se { bottom: -4px; right: -4px; cursor: se-resize; }
+
+        .toolbar {
+            position: fixed;
+            top: 10px;
+            left: 10px;
+            z-index: 1000;
+            background: white;
+            padding: 10px;
+            border-radius: 5px;
+            box-shadow: 0 0 10px rgba(0,0,0,0.1);
+        }
+
+        .toolbar button {
+            margin-right: 5px;
+            padding: 5px 10px;
+            cursor: pointer;
+        }
+
+        .toolbar button.active {
+            background: #007bff;
+            color: white;
+            border: none;
+        }
+
+        .selected-annotation {
+            border: 2px solid #0000FF;
+        }
+    </style>
+</head>
+<body>
+<div class="toolbar">
+    <button id="cursorTool">Select</button>
+    <button id="rectangleTool">Rectangle</button>
+    <button id="saveBtn">Save</button>
+    <button id="loadBtn">Load</button>
+    <button id="deleteBtn" disabled>Delete</button>
+</div>
+
+<div class="container">
+    <div id="pdf-container"></div>
+    <div class="sidebar">
+        <h3>Annotations</h3>
+        <div id="annotations-list"></div>
+    </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.4.120/pdf.min.js"></script>
+<script>
+    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.4.120/pdf.worker.min.js';
+
+    class PDFAnnotator {
+        constructor(container) {
+            this.container = container;
+            this.pdfDocument = null;
+            this.currentTool = 'cursor';
+            this.pages = new Map();
+            this.isDrawing = false;
+            this.currentAnnotation = null;
+            this.selectedAnnotation = null;
+            this.drawStart = null;
+            this.lastMousePos = null;
+            this.isResizing = false;
+            this.resizeHandle = null;
+
+            this.initializeToolbar();
+            this.initializeEventListeners();
+        }
+
+        async loadPDF(url) {
+            try {
+                const loadingTask = pdfjsLib.getDocument(url);
+                this.pdfDocument = await loadingTask.promise;
+                await this.renderAllPages();
+            } catch (error) {
+                console.error('Error loading PDF:', error);
+            }
+        }
+
+        async renderAllPages() {
+            const container = this.container;
+            container.innerHTML = '';
+
+            for (let pageNum = 1; pageNum <= this.pdfDocument.numPages; pageNum++) {
+                await this.renderPage(pageNum);
+            }
+        }
+
+        updateSidebar() {
+            const sidebarList = document.getElementById('annotations-list');
+            sidebarList.innerHTML = '';
+
+            let annotationIndex = 0;
+            this.pages.forEach((pageInfo, pageNumber) => {
+                pageInfo.annotations.forEach(annotation => {
+                    annotationIndex++;
+                    const item = document.createElement('div');
+                    item.className = 'annotation-item';
+                    if (this.selectedAnnotation &&
+                        parseInt(this.selectedAnnotation.style.left) === annotation.left &&
+                        parseInt(this.selectedAnnotation.style.top) === annotation.top) {
+                        item.classList.add('selected');
+                    }
+
+                    item.innerHTML = `
+                            <div>Annotation ${annotationIndex}</div>
+                            <div class="annotation-meta">
+                                Page ${pageNumber} |
+                                ${annotation.width}×${annotation.height}
+                            </div>
+                        `;
+
+                    item.addEventListener('click', () => {
+                        this.navigateToAnnotation(pageNumber, annotation);
+                    });
+
+                    sidebarList.appendChild(item);
+                });
+            });
+        }
+
+        navigateToAnnotation(pageNumber, annotation) {
+            // Find the page container
+            const pageContainer = document.getElementById(`page-${pageNumber}`);
+            if (pageContainer) {
+                // Scroll to the page
+                pageContainer.scrollIntoView({ behavior: 'smooth' });
+
+                // Find and highlight the annotation
+                const annotationElement = Array.from(pageContainer.querySelectorAll('.annotation'))
+                    .find(elem =>
+                        parseInt(elem.style.left) === annotation.left &&
+                        parseInt(elem.style.top) === annotation.top
+                    );
+
+                if (annotationElement) {
+                    this.selectAnnotation(annotationElement);
+                }
+            }
+        }
+
+
+        async renderPage(pageNumber) {
+            const page = await this.pdfDocument.getPage(pageNumber);
+            const viewport = page.getViewport({ scale: 1.5 });
+
+            const pageContainer = document.createElement('div');
+            pageContainer.className = 'page-container';
+            pageContainer.id = `page-${pageNumber}`;
+            pageContainer.style.width = `${viewport.width}px`;
+            pageContainer.style.height = `${viewport.height}px`;
+
+            const canvas = document.createElement('canvas');
+            const context = canvas.getContext('2d');
+            canvas.width = viewport.width;
+            canvas.height = viewport.height;
+
+            const annotationLayer = document.createElement('div');
+            annotationLayer.className = 'annotation-layer';
+            annotationLayer.style.width = `${viewport.width}px`;
+            annotationLayer.style.height = `${viewport.height}px`;
+
+            pageContainer.appendChild(canvas);
+            pageContainer.appendChild(annotationLayer);
+            this.container.appendChild(pageContainer);
+
+            await page.render({
+                canvasContext: context,
+                viewport: viewport
+            }).promise;
+
+            this.pages.set(pageNumber, {
+                canvas,
+                context,
+                annotationLayer,
+                viewport,
+                annotations: []
+            });
+        }
+
+        createResizeHandles(annotationElement) {
+            const positions = ['nw', 'ne', 'sw', 'se'];
+            positions.forEach(pos => {
+                const handle = document.createElement('div');
+                handle.className = `resize-handle ${pos}`;
+                handle.dataset.handle = pos;
+                annotationElement.appendChild(handle);
+            });
+        }
+
+        initializeToolbar() {
+            document.getElementById('cursorTool').addEventListener('click', () => this.setTool('cursor'));
+            document.getElementById('rectangleTool').addEventListener('click', () => this.setTool('rectangle'));
+            document.getElementById('saveBtn').addEventListener('click', () => this.saveAnnotations());
+            document.getElementById('loadBtn').addEventListener('click', () => this.loadAnnotations());
+            document.getElementById('deleteBtn').addEventListener('click', () => this.deleteSelectedAnnotation());
+
+            document.getElementById('cursorTool').classList.add('active');
+        }
+
+        setTool(toolName) {
+            this.currentTool = toolName;
+            document.querySelectorAll('.toolbar button').forEach(btn => {
+                btn.classList.remove('active');
+            });
+            document.getElementById(`${toolName}Tool`).classList.add('active');
+
+            if (this.selectedAnnotation) {
+                this.deselectAnnotation();
+            }
+        }
+
+        initializeEventListeners() {
+            this.container.addEventListener('mousedown', this.handleMouseDown.bind(this));
+            this.container.addEventListener('mousemove', this.handleMouseMove.bind(this));
+            this.container.addEventListener('mouseup', this.handleMouseUp.bind(this));
+        }
+
+        getPageFromEvent(event) {
+            const pageContainer = event.target.closest('.page-container');
+            if (!pageContainer) return null;
+
+            const pageNumber = parseInt(pageContainer.id.split('-')[1]);
+            const pageInfo = this.pages.get(pageNumber);
+
+            const rect = pageContainer.getBoundingClientRect();
+            const x = event.clientX - rect.left;
+            const y = event.clientY - rect.top;
+
+            return { pageNumber, pageInfo, x, y };
+        }
+
+        handleMouseDown(event) {
+            const pageData = this.getPageFromEvent(event);
+            if (!pageData) return;
+
+            const { pageNumber, pageInfo, x, y } = pageData;
+
+            // Check if clicking resize handle
+            const resizeHandle = event.target.closest('.resize-handle');
+            if (resizeHandle) {
+                this.isResizing = true;
+                this.resizeHandle = resizeHandle.dataset.handle;
+                return;
+            }
+
+            if (this.currentTool === 'rectangle') {
+                this.isDrawing = true;
+                this.drawStart = { x, y };
+
+                const annotationElem = document.createElement('div');
+                annotationElem.className = 'annotation';
+                annotationElem.style.left = `${x}px`;
+                annotationElem.style.top = `${y}px`;
+                this.createResizeHandles(annotationElem);
+                pageInfo.annotationLayer.appendChild(annotationElem);
+
+                this.currentAnnotation = {
+                    element: annotationElem,
+                    pageNumber: pageNumber
+                };
+            } else if (this.currentTool === 'cursor') {
+                const annotationElem = event.target.closest('.annotation');
+                if (annotationElem) {
+                    this.selectAnnotation(annotationElem);
+                    this.lastMousePos = { x, y };
+                } else {
+                    this.deselectAnnotation();
+                }
+            }
+        }
+
+        handleMouseMove(event) {
+            const pageData = this.getPageFromEvent(event);
+            if (!pageData) return;
+
+            const { x, y } = pageData;
+
+            if (this.isResizing && this.selectedAnnotation) {
+                this.handleResize(x, y);
+            } else if (this.isDrawing && this.currentAnnotation) {
+                this.updateRectangleSize(this.currentAnnotation.element, x, y);
+            } else if (this.selectedAnnotation && this.lastMousePos) {
+                this.moveAnnotation(x, y);
+            }
+        }
+
+        handleMouseUp() {
+            if (this.isDrawing && this.currentAnnotation) {
+                const pageInfo = this.pages.get(this.currentAnnotation.pageNumber);
+                if (pageInfo) {
+                    const element = this.currentAnnotation.element;
+                    pageInfo.annotations.push({
+                        left: parseInt(element.style.left),
+                        top: parseInt(element.style.top),
+                        width: parseInt(element.style.width),
+                        height: parseInt(element.style.height)
+                    });
+                    this.updateSidebar(); // Update after adding annotation
+                }
+            }
+
+            this.isDrawing = false;
+            this.currentAnnotation = null;
+            this.isResizing = false;
+            this.resizeHandle = null;
+            this.lastMousePos = null;
+        }
+        handleResize(x, y) {
+            const element = this.selectedAnnotation;
+            const rect = element.getBoundingClientRect();
+            const pageRect = element.closest('.page-container').getBoundingClientRect();
+
+            const relX = x;
+            const relY = y;
+
+            let newLeft = parseInt(element.style.left);
+            let newTop = parseInt(element.style.top);
+            let newWidth = parseInt(element.style.width);
+            let newHeight = parseInt(element.style.height);
+
+            switch (this.resizeHandle) {
+                case 'nw':
+                    newWidth = parseInt(element.style.left) + parseInt(element.style.width) - relX;
+                    newHeight = parseInt(element.style.top) + parseInt(element.style.height) - relY;
+                    newLeft = relX;
+                    newTop = relY;
+                    break;
+                case 'ne':
+                    newWidth = relX - parseInt(element.style.left);
+                    newHeight = parseInt(element.style.top) + parseInt(element.style.height) - relY;
+                    newTop = relY;
+                    break;
+                case 'sw':
+                    newWidth = parseInt(element.style.left) + parseInt(element.style.width) - relX;
+                    newHeight = relY - parseInt(element.style.top);
+                    newLeft = relX;
+                    break;
+                case 'se':
+                    newWidth = relX - parseInt(element.style.left);
+                    newHeight = relY - parseInt(element.style.top);
+                    break;
+            }
+
+            if (newWidth > 0 && newHeight > 0) {
+                element.style.width = `${newWidth}px`;
+                element.style.height = `${newHeight}px`;
+                element.style.left = `${newLeft}px`;
+                element.style.top = `${newTop}px`;
+            }
+        }
+
+        updateRectangleSize(element, x, y) {
+            const width = Math.abs(x - this.drawStart.x);
+            const height = Math.abs(y - this.drawStart.y);
+            const left = Math.min(x, this.drawStart.x);
+            const top = Math.min(y, this.drawStart.y);
+
+            element.style.width = `${width}px`;
+            element.style.height = `${height}px`;
+            element.style.left = `${left}px`;
+            element.style.top = `${top}px`;
+        }
+
+        moveAnnotation(x, y) {
+            const dx = x - this.lastMousePos.x;
+            const dy = y - this.lastMousePos.y;
+
+            const currentLeft = parseInt(this.selectedAnnotation.style.left);
+            const currentTop = parseInt(this.selectedAnnotation.style.top);
+
+            this.selectedAnnotation.style.left = `${currentLeft + dx}px`;
+            this.selectedAnnotation.style.top = `${currentTop + dy}px`;
+
+            this.lastMousePos = { x, y };
+        }
+
+        selectAnnotation(annotationElem) {
+            if (this.selectedAnnotation) {
+                this.selectedAnnotation.classList.remove('selected-annotation');
+            }
+            this.selectedAnnotation = annotationElem;
+            annotationElem.classList.add('selected-annotation');
+            document.getElementById('deleteBtn').disabled = false;
+            this.updateSidebar(); // Update to show selection in sidebar
+        }
+
+        deselectAnnotation() {
+            if (this.selectedAnnotation) {
+                this.selectedAnnotation.classList.remove('selected-annotation');
+                this.selectedAnnotation = null;
+                document.getElementById('deleteBtn').disabled = true;
+                this.updateSidebar(); // Update to remove selection in sidebar
+            }
+        }
+        deleteSelectedAnnotation() {
+            if (this.selectedAnnotation) {
+                const pageContainer = this.selectedAnnotation.closest('.page-container');
+                const pageNumber = parseInt(pageContainer.id.split('-')[1]);
+                const pageInfo = this.pages.get(pageNumber);
+
+                this.selectedAnnotation.remove();
+
+                if (pageInfo) {
+                    const annotationIndex = pageInfo.annotations.findIndex(a =>
+                        a.left === parseInt(this.selectedAnnotation.style.left) &&
+                        a.top === parseInt(this.selectedAnnotation.style.top)
+                    );
+                    if (annotationIndex !== -1) {
+                        pageInfo.annotations.splice(annotationIndex, 1);
+                    }
+                }
+
+                this.selectedAnnotation = null;
+                document.getElementById('deleteBtn').disabled = true;
+                this.updateSidebar(); // Update after deleting annotation
+            }
+        }
+
+        saveAnnotations() {
+            const annotations = {};
+            this.pages.forEach((pageInfo, pageNumber) => {
+                annotations[pageNumber] = pageInfo.annotations;
+            });
+
+            const blob = new Blob([JSON.stringify(annotations)], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'annotations.json';
+            a.click();
+
+            URL.revokeObjectURL(url);
+        }
+
+        loadAnnotations() {
+            const input = document.createElement('input');
+            input.type = 'file';
+            input.accept = 'application/json';
+
+            input.onchange = async (e) => {
+                const file = e.target.files[0];
+                const text = await file.text();
+                const annotations = JSON.parse(text);
+
+                this.pages.forEach(pageInfo => {
+                    pageInfo.annotationLayer.innerHTML = '';
+                    pageInfo.annotations = [];
+                });
+
+                Object.entries(annotations).forEach(([pageNumber, pageAnnotations]) => {
+                    const pageInfo = this.pages.get(parseInt(pageNumber));
+                    if (pageInfo) {
+                        pageAnnotations.forEach(annotation => {
+                            const element = document.createElement('div');
+                            element.className = 'annotation';
+                            element.style.left = `${annotation.left}px`;
+                            element.style.top = `${annotation.top}px`;
+                            element.style.width = `${annotation.width}px`;
+                            element.style.height = `${annotation.height}px`;
+
+                            this.createResizeHandles(element);
+                            pageInfo.annotationLayer.appendChild(element);
+                            pageInfo.annotations.push(annotation);
+                        });
+                    }
+                });
+
+                this.updateSidebar(); // Update after loading annotations
+            };
+
+            input.click();
+        }
+    }
+
+    // Initialize the annotator
+    const container = document.getElementById('pdf-container');
+    const annotator = new PDFAnnotator(container);
+
+    // Load a PDF (replace with your PDF URL)
+    annotator.loadPDF('rust.pdf');
+</script>
+</body>
+</html>
